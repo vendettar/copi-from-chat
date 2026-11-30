@@ -356,6 +356,138 @@ function recoverMalformedFinalReply(raw, requestId) {
   return text ? { requestId, type: 'final', text, recoveredMalformedFinal: true } : null;
 }
 
+// Strict, zero-string-mutation JSON closing-delimiter repair.
+// Rescues common nested bracket typos from web models (e.g. dropping `]` or `}` between
+// `edit`'s `edits` array and a chained `,{"name":"bash",...}` call) at 0 extra web quota.
+// NEVER alters any character inside JSON string literals and bails out on mid-string truncation.
+function repairJsonDelimiters(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.includes('"requestId"')) return null;
+
+  const stack = [];
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let insertions = 0;
+  const MAX_INSERTIONS = 4;
+  const closerFor = open => (open === '{' ? '}' : ']');
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '{' || ch === '[') {
+      stack.push(ch);
+      out += ch;
+      continue;
+    }
+
+    if (ch === '}' || ch === ']') {
+      const expected = ch === '}' ? '{' : '[';
+      if (stack.at(-1) === expected) {
+        stack.pop();
+        out += ch;
+        continue;
+      }
+      // Look 1–2 frames down for a matching opener and insert the missing inner closer(s).
+      let matchDepth = -1;
+      for (let d = 1; d <= 2 && stack.length - 1 - d >= 0; d++) {
+        if (stack[stack.length - 1 - d] === expected) {
+          matchDepth = d;
+          break;
+        }
+      }
+      if (matchDepth < 0 || insertions + matchDepth > MAX_INSERTIONS) return null;
+      for (let k = 0; k < matchDepth; k++) {
+        out += closerFor(stack.pop());
+        insertions++;
+      }
+      stack.pop();
+      out += ch;
+      continue;
+    }
+
+    if (ch === ',') {
+      // Inside an object (`{`), a comma can NEVER be followed by `{` or `[` — only `"key":`.
+      // When the model drops closing `}`/`]` before a chained `,{"name":...}` call in `calls:[...]`,
+      // unwind 1–2 frames back to the enclosing `[` before emitting `,`.
+      let j = i + 1;
+      while (j < trimmed.length && /\s/.test(trimmed[j])) j++;
+      const nextCh = trimmed[j];
+      if (stack.at(-1) === '{' && (nextCh === '{' || nextCh === '[')) {
+        let arrayDepth = -1;
+        for (let d = 1; d <= 2 && stack.length - 1 - d >= 0; d++) {
+          if (stack[stack.length - 1 - d] === '[') {
+            arrayDepth = d;
+            break;
+          }
+        }
+        if (arrayDepth > 0 && insertions + arrayDepth <= MAX_INSERTIONS) {
+          for (let k = 0; k < arrayDepth; k++) {
+            out += closerFor(stack.pop());
+            insertions++;
+          }
+        }
+      }
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  // Never guess when truncated inside an open string literal.
+  if (inString) return null;
+  while (stack.length > 0 && insertions < MAX_INSERTIONS) {
+    out += closerFor(stack.pop());
+    insertions++;
+  }
+  if (insertions === 0 || stack.length > 0) return null;
+
+  try {
+    const value = JSON.parse(out);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (value.type === 'tool_calls') {
+      if (!Array.isArray(value.calls) || !value.calls.length) return null;
+      for (const call of value.calls) {
+        if (!call || typeof call !== 'object' || typeof call.name !== 'string' || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
+          return null;
+        }
+        if (call.name === 'edit' && call.arguments.edits !== undefined) {
+          if (!Array.isArray(call.arguments.edits) || call.arguments.edits.some(e => !e || typeof e !== 'object' || typeof e.oldText !== 'string' || typeof e.newText !== 'string')) {
+            return null;
+          }
+        }
+      }
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function formatErrorNearSnippet(raw, offset) {
+  if (offset === null || typeof raw !== 'string') return '';
+  const safeOffset = Math.max(0, Math.min(raw.length, offset));
+  const clean = s => s.replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t');
+  const before = clean(raw.slice(Math.max(0, safeOffset - 28), safeOffset));
+  const after = clean(raw.slice(safeOffset, Math.min(raw.length, safeOffset + 28)));
+  return `, near="${before}<<<HERE>>>${after}"`;
+}
+
 function tryParseJsonRelaxed(raw) {
   try {
     return { ok: true, value: JSON.parse(raw), relaxed: false };
@@ -374,7 +506,12 @@ function tryParseJsonRelaxed(raw) {
         return { ok: true, value: JSON.parse(escapedCtrl), relaxed: 'control_chars' };
       } catch { /* try next recovery */ }
     }
-    // 3. Recover typographic smart quotes (“ / ”) turned from ASCII quotes by un-fenced Markdown — ONLY
+    // 3. Recover missing structural closing `]`/`}` (e.g. `edits:[{...}},{"name":"bash",...]`) without touching any string literal.
+    const delimiterRepaired = repairJsonDelimiters(escapedCtrl);
+    if (delimiterRepaired) {
+      return { ok: true, value: delimiterRepaired, relaxed: 'delimiters' };
+    }
+    // 4. Recover typographic smart quotes (“ / ”) turned from ASCII quotes by un-fenced Markdown — ONLY
     //    accepted downstream for read-only type="final" replies (never tool_calls!).
     if (/[“”]/.test(escapedCtrl)) {
       const straightQuotes = escapedCtrl.replace(/[“”]/g, '"');
@@ -424,7 +561,8 @@ export function parseReply(reply, requestId, tools, { allowPlainTextFinal = fals
         const offset = position !== undefined ? Number(position) : /end of JSON/i.test(error.message) ? raw.length : null;
         const points = offset === null ? 'unknown' : Array.from(raw.slice(offset)).slice(0, 8).map(char => 'U+' + char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')).join(' ') || 'EOF';
         const errSummary = String(error.message ?? '').replace(/\s+/g, ' ').slice(0, 140);
-        syntax = `candidate length=${raw.length}, error="${errSummary}", offset=${offset ?? 'unknown'}, code points=${points}`;
+        const near = formatErrorNearSnippet(raw, offset);
+        syntax = `candidate length=${raw.length}, error="${errSummary}", offset=${offset ?? 'unknown'}${near}, code points=${points}`;
         malformedCurrent ||= raw.includes(requestId);
         if (allowPlainTextFinal && !malformedFinalCandidate) {
           malformedFinalCandidate = recoverMalformedFinalReply(raw, requestId);

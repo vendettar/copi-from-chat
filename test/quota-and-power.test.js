@@ -838,3 +838,44 @@ test('workspace snapshot summarizes Maven pom.xml, ignores target/, and preloads
   assert.match(expanded.text, /middle omitted:.*total lines/);
   assert.match(expanded.text, /FATAL_LATEST_ERROR_MARKER/);
 });
+
+test('parseReply repairs missing closing delimiters in chained [edit, bash] tool_calls at 0 quota while rejecting mid-string truncation and showing readable near context', () => {
+  const tools = [
+    { name: 'edit', description: 'Edit', parameters: { type: 'object' } },
+    { name: 'bash', description: 'Bash', parameters: { type: 'object' } }
+  ];
+
+  // Exact real-world failure: model dropped `]` and `}` between edits:[{...}] and ,{"name":"bash",...}
+  // producing `..."}},{"name":"bash"...` (V8 error: Expected ',' or ']' at `},{"name`).
+  const missingBracketAndBrace = '{"requestId":"r5-beef","type":"tool_calls","calls":[{"name":"edit","arguments":{"path":"src/Pa.java","edits":[{"oldText":"if (a == 1) {\\n  return true;\\n}","newText":"if (a == 1) {\\n  return false;\\n}"}},{"name":"bash","arguments":{"command":"mvn test"}}]}';
+  const r1 = parseReply({ completed: true, text: missingBracketAndBrace, codeBlocks: [missingBracketAndBrace] }, 'r5-beef', tools);
+  assert.equal(r1.type, 'tool_calls');
+  assert.equal(r1.calls.length, 2);
+  assert.equal(r1.calls[0].name, 'edit');
+  assert.equal(r1.calls[0].arguments.path, 'src/Pa.java');
+  assert.equal(r1.calls[0].arguments.edits[0].oldText, 'if (a == 1) {\n  return true;\n}');
+  assert.equal(r1.calls[0].arguments.edits[0].newText, 'if (a == 1) {\n  return false;\n}');
+  assert.equal(r1.calls[1].name, 'bash');
+  assert.equal(r1.calls[1].arguments.command, 'mvn test');
+
+  // Variant 2: model dropped only `]` (`...}}},{"name":"bash"...`).
+  const missingOnlyBracket = '{"requestId":"r6-cafe","type":"tool_calls","calls":[{"name":"edit","arguments":{"path":"src/Pa.java","edits":[{"oldText":"foo","newText":"bar"}}},{"name":"bash","arguments":{"command":"mvn test"}}]}';
+  const r2 = parseReply({ completed: true, text: missingOnlyBracket, codeBlocks: [missingOnlyBracket] }, 'r6-cafe', tools);
+  assert.equal(r2.calls.length, 2);
+  assert.equal(r2.calls[0].arguments.edits[0].newText, 'bar');
+  assert.equal(r2.calls[1].arguments.command, 'mvn test');
+
+  // Safety: mid-string truncation in tool_calls must NEVER be guessed or executed!
+  const truncatedMidString = '{"requestId":"r7-dead","type":"tool_calls","calls":[{"name":"bash","arguments":{"command":"rm -rf /tmp/foo';
+  assert.throws(
+    () => parseReply({ completed: true, text: truncatedMidString, codeBlocks: [truncatedMidString] }, 'r7-dead', tools, { allowPlainTextFinal: true }),
+    /Cannot parse the web reply/
+  );
+
+  // Readable `near="...<<<HERE>>>..."` context appears in format errors so repair turns fix in 1 shot.
+  const brokenKey = '{"requestId":"r8-1234","type":"tool_calls","calls":[{"name":"bash","arguments":{command:"ls"}}]}';
+  assert.throws(
+    () => parseReply({ completed: true, text: brokenKey, codeBlocks: [brokenKey] }, 'r8-1234', tools),
+    /near=".*<<<HERE>>>.*command/
+  );
+});
