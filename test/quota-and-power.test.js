@@ -281,14 +281,15 @@ test('lean continue header, compact bootstrap wire schemas, and <docs> stripping
   });
   // Header without JSON payload should be ~450-550 chars (down from 3,115 chars in v0.1.0).
   const contHeader = contPrompt.split('\nTASK_CONTEXT_JSON:\n')[0];
-  assert.ok(contHeader.length < 650, `Expected continue header < 650 chars, got ${contHeader.length}`);
+  assert.ok(contHeader.length < 700, `Expected continue header < 700 chars, got ${contHeader.length}`);
   assert.match(contPrompt, /\nTASK_CONTEXT_JSON:\n/);
   assert.match(contPrompt, /<<<COPILOT_REPLY_START:req-123>>>/);
-  assert.match(contPrompt, /```json/);
+  assert.match(contPrompt, /Markdown fenced JSON code block/);
+  assert.ok(!contPrompt.includes('`'), 'continue prompt must contain zero backticks so M365 never rewrites ``` to \\\\');
 
   assert.throws(
     () => parseReply({ completed: true, text: '<<<COPILOT_REPLY_START:r1>>>\n{"requestId":"r1","type":"tool_calls","calls":[{"name":"bash","arguments":{"command":"python -c "p=1""}}]}\n<<<COPILOT_REPLY_END:r1>>>', codeBlocks: [] }, 'r1', [{ name: 'bash' }]),
-    error => error.code === 'COPILOT_REPLY_FORMAT' && /Missing ```json code fence/.test(error.message)
+    error => error.code === 'COPILOT_REPLY_FORMAT' && /Missing Markdown fenced JSON code block/.test(error.message) && !error.message.includes('`')
   );
 
   const bloatedSys = 'Intro.\n\n<tools>\n- read: Read\n</tools>\n\n<rules>\n- Be concise\n</rules>\n\n<docs>\nPi docs: ' + 'x'.repeat(1200) + '\n</docs>\n\n<addendum>\nKeep this.\n</addendum>';
@@ -716,22 +717,24 @@ test('provider re-reads latest DOM reply once at 0 web quota when a lazy code bl
 test('bootstrap enforces concise ASCII/English wire discipline, continue header stays ultra-lean, and final normalization saves repair quota', () => {
   const boot = promptFor({ mode: 'bootstrap', requestId: 'r1-aaaa', sessionId: 's1', systemPrompt: 'Work.', messages: [], tools: [] });
   assert.match(boot, /Reply concisely in the user's language; keep code, comments, tool args, and JSON syntax\/quotes in standard ASCII\/English/);
+  assert.ok(!boot.includes('`'), 'bootstrap prompt must contain zero backticks so M365 never sanitizes ``` into \\\\');
 
   const cont = promptFor({ mode: 'continue', requestId: 'r2-bbbb', sessionId: 's1', previousRequestId: 'r1-aaaa', messages: [] });
   const headerOnly = cont.split('\nTASK_CONTEXT_JSON:\n')[0];
-  assert.ok(headerOnly.length < 620, `continue header should stay lean (<620 chars), got ${headerOnly.length}`);
-  assert.match(headerOnly, /<<<COPILOT_REPLY_START:r2-bbbb>>>\n\n```json\n\{"requestId":"r2-bbbb","type":"tool_calls"/);
+  assert.ok(headerOnly.length < 700, `continue header should stay lean (<700 chars), got ${headerOnly.length}`);
+  assert.ok(!headerOnly.includes('`'), 'continue header must contain zero backticks');
+  assert.match(headerOnly, /three backticks followed by json/i);
 
-  // Repair prepends CRITICAL fence alert when previous reply had code blocks=0.
+  // Repair prepends CRITICAL fence alert when previous reply had code blocks=0, also with zero backticks.
   const rep = promptFor({
     mode: 'repair',
     requestId: 'r3-cccc',
     sessionId: 's1',
     replacesRequestId: 'r2-bbbb',
-    formatIssue: 'Cannot parse the web reply as protocol JSON (code blocks=0, text=904 characters). Missing ```json code fence'
+    formatIssue: 'Cannot parse the web reply as protocol JSON (code blocks=0, text=904 characters). Missing Markdown fenced JSON code block'
   });
-  assert.match(rep, /^CRITICAL: Your previous reply had NO ```json code fence/);
-  assert.match(rep, /<<<COPILOT_REPLY_START:r3-cccc>>>\n\n```json\n\{"requestId":"r3-cccc","type":"tool_calls"/);
+  assert.match(rep, /^CRITICAL: Your previous reply was NOT inside a Markdown fenced JSON code block/);
+  assert.ok(!rep.includes('`'), 'repair prompt must contain zero backticks');
 
   // Embedded newline inside final.lines normalizes locally at 0 quota when allowPlainTextFinal is enabled.
   const embeddedNl = JSON.stringify({ requestId: 'r2-bbbb', type: 'final', lines: ['第一段\n第二段', '第三段'], extraNote: 'ignored' });

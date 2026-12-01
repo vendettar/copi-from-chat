@@ -199,36 +199,33 @@ function dedupeRepeatedReadResults(messages, callsById, tabReadCache) {
 }
 
 export function promptFor(payload) {
+  // IMPORTANT: Never put literal triple backticks in outgoing prompts — M365 Copilot Web's
+  // user-message sanitizer rewrites ``` into \\ (turning ```json into \\json), which caused
+  // Think deeper to literally emit \json ... \ instead of a real Markdown fenced code block!
   if (payload.mode === 'continue') {
     return `Continue after previousRequestId (same systemPrompt/tools; messages has ONLY new input/toolResults; calls run sequentially).
-Use NEW requestId "${payload.requestId}". ALWAYS wrap JSON (BOTH tool_calls and final) in a fenced \`\`\`json block with blank lines around it:
+Use NEW requestId "${payload.requestId}". Between the markers, wrap the JSON (tool_calls or final) in a Markdown fenced JSON code block (opening line: three backticks followed by json; closing line: three backticks; never raw text or backslashes):
 <<<COPILOT_REPLY_START:${payload.requestId}>>>
-
-\`\`\`json
+[fenced json code block:]
 {"requestId":"${payload.requestId}","type":"tool_calls","calls":[{"name":"...","arguments":{}}]}
-\`\`\`
-
 <<<COPILOT_REPLY_END:${payload.requestId}>>>
-For final, use {"requestId":"${payload.requestId}","type":"final","lines":[...]} inside the same \`\`\`json fence.
+For final: {"requestId":"${payload.requestId}","type":"final","lines":[...]} inside that fenced json block.
 TASK_CONTEXT_JSON:
 ${JSON.stringify(payload)}`;
   }
 
   if (payload.mode === 'repair') {
-    const missingFence = /code blocks=0|Missing ```json/i.test(String(payload.formatIssue ?? ''));
+    const missingFence = /code blocks=0|Missing Markdown fenced JSON/i.test(String(payload.formatIssue ?? ''));
     const fenceAlert = missingFence
-      ? 'CRITICAL: Your previous reply had NO ```json code fence (code blocks=0), so webpage Markdown stripped \\" backslashes and broke the JSON! You MUST wrap the JSON inside a ```json ... ``` fenced code block with a blank line above and below the fence.\n'
+      ? 'CRITICAL: Your previous reply was NOT inside a Markdown fenced JSON code block (code blocks=0), so webpage Markdown stripped escaped quotes/backslashes! You MUST wrap the JSON inside a standard Markdown fenced JSON code block (three backticks + json on its own opening line, then the JSON, then three backticks on its own closing line — NEVER backslashes like \\json or raw unfenced JSON).\n'
       : '';
     return `${fenceAlert}FORMAT CORRECTION for replacesRequestId: previous reply broke the JSON format, so NO local tools ran. Fix formatIssue and re-emit the intended response with NEW requestId "${payload.requestId}" (do not invent tool results).
-ALWAYS wrap ONE valid ASCII JSON object inside a \`\`\`json code fence with blank lines around the fence:
+Between the markers, wrap ONE valid ASCII JSON object inside a standard Markdown fenced JSON code block (three backticks + json on its own line, then JSON, then three backticks):
 <<<COPILOT_REPLY_START:${payload.requestId}>>>
-
-\`\`\`json
+[Markdown fenced json code block containing ONE JSON object:]
 {"requestId":"${payload.requestId}","type":"tool_calls","calls":[{"name":"tool_name","arguments":{}}]}
-\`\`\`
-
 <<<COPILOT_REPLY_END:${payload.requestId}>>>
-For final, emit {"requestId":"${payload.requestId}","type":"final","lines":["..."]} inside the EXACT same \`\`\`json code fence.
+For final, put {"requestId":"${payload.requestId}","type":"final","lines":["..."]} inside that same fenced json code block.
 TASK_CONTEXT_JSON:
 ${JSON.stringify(payload)}`;
   }
@@ -245,21 +242,15 @@ QUOTA EFFICIENCY (daily turns are scarce):
 - calls execute SEQUENTIALLY in array order: chain dependent edits and verification in ONE turn (e.g. [edit, bash("npm test")]).
 - Read files <300 lines whole in one read call; use preloaded context directly without re-reading. Never waste a turn narrating planned tool calls.
 Implementation tasks require actual tool execution and verification (a plan or snippet for the user to paste is not completion). Answer questions directly without unnecessary edits.
-Reply format — exact markers on their own lines wrapping ONE \`\`\`json fenced code block with blank lines before and after the fence (BOTH final and tool_calls MUST use the \`\`\`json code fence so webpage Markdown preserves escaped quotes/backslashes; NEVER emit raw unfenced JSON):
+Reply format — exact START and END markers on their own lines wrapping ONE standard Markdown fenced JSON code block (opening line: three backticks followed by json; closing line: three backticks; BOTH final and tool_calls MUST be inside a real fenced json code block so webpage Markdown preserves escaped quotes/backslashes — NEVER emit raw unfenced JSON or backslash fences):
 <<<COPILOT_REPLY_START:${payload.requestId}>>>
-
-\`\`\`json
+[Markdown fenced json code block containing ONE JSON object:]
 {"requestId":"${payload.requestId}","type":"final","lines":["first paragraph","","next paragraph"]}
-\`\`\`
-
 <<<COPILOT_REPLY_END:${payload.requestId}>>>
-Or for tool calls (inside the EXACT same markers and \`\`\`json code fence):
+Or for tool calls (inside the EXACT same markers and Markdown fenced json code block):
 <<<COPILOT_REPLY_START:${payload.requestId}>>>
-
-\`\`\`json
+[Markdown fenced json code block containing ONE JSON object:]
 {"requestId":"${payload.requestId}","type":"tool_calls","calls":[{"name":"tool_name","arguments":{}}]}
-\`\`\`
-
 <<<COPILOT_REPLY_END:${payload.requestId}>>>
 Rules: final uses "lines" (one Markdown line per string, "" for blank lines, code fences/lines as separate items; no literal \\n layout breaks; preserve intentional escapes). Escape JSON strings once (actual newlines in tool args -> \\n; literal \\n -> \\\\n). Copy requestId verbatim. Reply concisely in the user's language; keep code, comments, tool args, and JSON syntax/quotes in standard ASCII/English. Prefer forward slashes in Windows paths. No commentary outside markers.
 TASK_CONTEXT_JSON:
@@ -609,7 +600,7 @@ export function parseReply(reply, requestId, tools, { allowPlainTextFinal = fals
       return { requestId, type: 'final', text: plain, recoveredPlainText: true };
     }
     const missingFenceHint = (reply.codeBlocks?.length ?? 0) === 0
-      ? ' Missing ```json code fence caused webpage Markdown to strip escaped quotes/backslashes — wrap the single-line JSON inside ```json ... ```.'
+      ? ' Missing Markdown fenced JSON code block caused webpage Markdown to strip escaped quotes/backslashes — wrap the JSON inside a standard Markdown fenced JSON code block (three backticks + json on its own line, then JSON, then three backticks; never backslashes).'
       : '';
     throw formatError(`Cannot parse the web reply as protocol JSON (code blocks=${reply.codeBlocks?.length ?? 0}, text=${reply.text?.length ?? 0} characters; ${syntax || 'no protocol object found'}).${missingFenceHint} No tools were executed.`);
   }
