@@ -19,7 +19,7 @@ import { loadPromptTemplates, renderPromptTemplate } from '../src/prompts.js';
 import { detectWebLimitNotice, formatQuotaShort, markThinkLimitedToday, readTodayQuota, recordWebTurn } from '../src/quota.js';
 import { createSearchTools } from '../src/search-tools.js';
 import { createUndoManager } from '../src/undo.js';
-import { compareSemver, runUpgrade } from '../src/upgrade.js';
+import { compareSemver, fetchLatestRelease, parseRedirectReleaseUrl, runUpgrade } from '../src/upgrade.js';
 
 const exec = promisify(execFile);
 const user = text => ({ role: 'user', content: text, timestamp: 1 });
@@ -719,7 +719,19 @@ test('bootstrap enforces concise ASCII/English wire discipline, continue header 
 
   const cont = promptFor({ mode: 'continue', requestId: 'r2-bbbb', sessionId: 's1', previousRequestId: 'r1-aaaa', messages: [] });
   const headerOnly = cont.split('\nTASK_CONTEXT_JSON:\n')[0];
-  assert.ok(headerOnly.length < 480, `continue header should stay lean (<480 chars), got ${headerOnly.length}`);
+  assert.ok(headerOnly.length < 620, `continue header should stay lean (<620 chars), got ${headerOnly.length}`);
+  assert.match(headerOnly, /<<<COPILOT_REPLY_START:r2-bbbb>>>\n\n```json\n\{"requestId":"r2-bbbb","type":"tool_calls"/);
+
+  // Repair prepends CRITICAL fence alert when previous reply had code blocks=0.
+  const rep = promptFor({
+    mode: 'repair',
+    requestId: 'r3-cccc',
+    sessionId: 's1',
+    replacesRequestId: 'r2-bbbb',
+    formatIssue: 'Cannot parse the web reply as protocol JSON (code blocks=0, text=904 characters). Missing ```json code fence'
+  });
+  assert.match(rep, /^CRITICAL: Your previous reply had NO ```json code fence/);
+  assert.match(rep, /<<<COPILOT_REPLY_START:r3-cccc>>>\n\n```json\n\{"requestId":"r3-cccc","type":"tool_calls"/);
 
   // Embedded newline inside final.lines normalizes locally at 0 quota when allowPlainTextFinal is enabled.
   const embeddedNl = JSON.stringify({ requestId: 'r2-bbbb', type: 'final', lines: ['第一段\n第二段', '第三段'], extraNote: 'ignored' });
@@ -878,4 +890,33 @@ test('parseReply repairs missing closing delimiters in chained [edit, bash] tool
     () => parseReply({ completed: true, text: brokenKey, codeBlocks: [brokenKey] }, 'r8-1234', tools),
     /near=".*<<<HERE>>>.*command/
   );
+});
+
+test('fetchLatestRelease falls back to curl API and non-API redirect URL when Node fetch fails or hits corporate proxy/rate limit', async () => {
+  const fromUrl = parseRedirectReleaseUrl('https://github.com/vendettar/copi-from-chat/releases/tag/v0.2.5');
+  assert.equal(fromUrl.version, '0.2.5');
+  assert.equal(fromUrl.downloadUrl, 'https://github.com/vendettar/copi-from-chat/releases/download/v0.2.5/copi-from-chat-0.2.5.tgz');
+
+  // Case 1: Node fetch throws TypeError("fetch failed") -> curlApiImpl rescues cleanly.
+  const viaCurlApi = await fetchLatestRelease({
+    fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' } }); },
+    curlApiImpl: async () => ({
+      tag_name: 'v0.2.5',
+      name: 'v0.2.5',
+      html_url: 'https://github.com/vendettar/copi-from-chat/releases/tag/v0.2.5',
+      assets: [{ name: 'copi-from-chat-0.2.5.tgz', browser_download_url: 'https://example.test/copi-0.2.5.tgz' }]
+    }),
+    curlRedirectImpl: async () => { throw new Error('should not reach redirect'); }
+  });
+  assert.equal(viaCurlApi.version, '0.2.5');
+  assert.equal(viaCurlApi.downloadUrl, 'https://example.test/copi-0.2.5.tgz');
+
+  // Case 2: Both fetch and curl API hit HTTP 403 rate limit -> curlRedirectImpl bypasses API limit!
+  const viaRedirect = await fetchLatestRelease({
+    fetchImpl: async () => ({ ok: false, status: 403, statusText: 'rate limit exceeded' }),
+    curlApiImpl: async () => { throw new Error('curl: (22) 403'); },
+    curlRedirectImpl: async () => 'https://github.com/vendettar/copi-from-chat/releases/tag/v0.2.5'
+  });
+  assert.equal(viaRedirect.version, '0.2.5');
+  assert.equal(viaRedirect.downloadUrl, 'https://github.com/vendettar/copi-from-chat/releases/download/v0.2.5/copi-from-chat-0.2.5.tgz');
 });
