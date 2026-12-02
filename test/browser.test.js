@@ -1,5 +1,8 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { CopilotBrowser } from '../src/browser.js';
 
@@ -27,7 +30,11 @@ async function fixture(t, config = {}) {
     ${config.noPicker ? '' : `<button id="${config.pickerId ?? 'picker'}" aria-haspopup="menu"${config.pickerAriaLabel ? ` aria-label="${config.pickerAriaLabel}"` : ''}>${config.pickerText ?? items[initialIndex]?.label ?? 'Auto'}</button>`}
     <div id="menu" role="menu" style="min-width:10px;min-height:10px" hidden></div>
     <div id="submenu" role="menu" style="min-width:10px;min-height:10px" hidden></div>
-    <div id="m365-chat-editor-target-element" contenteditable="true" data-lexical-editor="true"></div>
+    <div id="composer-wrap">
+      <div id="attachments"></div>
+      <div id="m365-chat-editor-target-element" contenteditable="true" data-lexical-editor="true"></div>
+      ${config.fileInputFallback ? '<input id="file-upload" type="file" accept="image/*" style="display:none" />' : ''}
+    </div>
     <button id="send">Send</button><button id="stop" data-testid="stop-button" hidden>Stop</button>
     <div id="alert" role="alert" hidden></div>
     <main id="replies"></main>
@@ -43,6 +50,34 @@ async function fixture(t, config = {}) {
       window.sent = [];
       window.inputSelections = [];
       window.sendClicks = 0;
+      window.attachedImages = [];
+
+      const renderAttachment = (file, via) => {
+        window.attachedImages.push({ name: file.name, type: file.type, size: file.size, via });
+        const strip = document.getElementById('attachments');
+        const chip = document.createElement('div');
+        chip.dataset.testid = 'image-preview';
+        const img = document.createElement('img');
+        img.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==';
+        img.width = 48;
+        img.height = 48;
+        chip.append(img);
+        strip.append(chip);
+      };
+      if (config.acceptPasteImage) {
+        composer.addEventListener('paste', event => {
+          const files = [...(event.clipboardData?.files ?? [])];
+          if (!files.length) return;
+          event.preventDefault();
+          for (const f of files) renderAttachment(f, 'paste');
+        });
+      }
+      const fileInput = document.getElementById('file-upload');
+      if (fileInput) {
+        fileInput.addEventListener('change', () => {
+          for (const f of [...(fileInput.files ?? [])]) renderAttachment(f, 'file-input');
+        });
+      }
 
       const updateChecks = () => {
         for (const el of document.querySelectorAll('[data-item-index]')) {
@@ -542,4 +577,41 @@ test('waits for M365 lazy-mounted code blocks before settling and preserves cont
     slot?.prepend(badge);
   });
   assert.equal(await browser.hasContinuation(), true);
+});
+
+test('attaches images to M365 composer via ClipboardEvent paste and falls back to file input before Send', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'copi-browser-img-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pngPath = join(dir, 'bug.png');
+  const pngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex'
+  );
+  await writeFile(pngPath, pngBytes);
+
+  // Case 1: Primary ClipboardEvent('paste') path (same as Ctrl+V in Edge).
+  const b1 = await fixture(t, { initialIndex: 2, acceptPasteImage: true });
+  if (!b1) return;
+  const r1 = await b1.ask('Inspect screenshot.', {
+    fresh: true,
+    images: [{ path: pngPath, name: 'bug.png', mimeType: 'image/png' }]
+  });
+  assert.equal(r1.completed, true);
+  const pasted = await b1.page.evaluate(() => window.attachedImages);
+  assert.equal(pasted.length, 1);
+  assert.equal(pasted[0].name, 'bug.png');
+  assert.equal(pasted[0].type, 'image/png');
+  assert.equal(pasted[0].via, 'paste');
+
+  // Case 2: Automatic <input type="file"> fallback when paste is not handled.
+  const b2 = await fixture(t, { initialIndex: 2, fileInputFallback: true });
+  const r2 = await b2.ask('Inspect via upload.', {
+    fresh: true,
+    images: [{ path: pngPath, name: 'bug.png', mimeType: 'image/png' }]
+  });
+  assert.equal(r2.completed, true);
+  const uploaded = await b2.page.evaluate(() => window.attachedImages);
+  assert.equal(uploaded.length, 1);
+  assert.equal(uploaded[0].name, 'bug.png');
+  assert.equal(uploaded[0].via, 'file-input');
 });

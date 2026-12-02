@@ -8,6 +8,10 @@ import {
   formatRecentActivity, getGitDiffSummary, readProjectRules, runLocalCommand
 } from './commands.js';
 import { runDoctor } from './doctor.js';
+import {
+  extractImageAttachmentsFromText, formatImagePromptNote, formatImageSize,
+  loadImageAttachment, MAX_IMAGES_PER_TURN, readClipboardImageAttachment
+} from './images.js';
 import { formatModelPreference } from './model-preference.js';
 import { normalizeCliPath } from './paths.js';
 import { buildEditFailureHint, runPostEditSyntaxCheck } from './post-edit-check.js';
@@ -136,6 +140,7 @@ export function createWebUI(browser, {
   let edgeState = browser?.mode === 'shared' ? 'connecting' : 'idle';
   let turnStartedAt = 0;
   let pendingRunContext = null;
+  let pendingImages = [];
   const sessionAllowedDirs = [...new Set(
     (Array.isArray(allowedDirs) ? allowedDirs : [])
       .filter(d => typeof d === 'string' && d.trim())
@@ -144,6 +149,44 @@ export function createWebUI(browser, {
   const toolStartTimes = new Map();
   const toolHistory = createToolHistoryStore();
   const undoManager = createUndoManager(cwd);
+
+  const attachImages = items => {
+    const list = Array.isArray(items) ? items.filter(Boolean) : [];
+    const added = [];
+    for (const item of list) {
+      if (pendingImages.length >= MAX_IMAGES_PER_TURN) break;
+      if (pendingImages.some(existing => existing.path === item.path)) continue;
+      pendingImages.push(item);
+      added.push(item);
+    }
+    requestFooterRender();
+    return { added, total: pendingImages.length, max: MAX_IMAGES_PER_TURN };
+  };
+
+  const consumePendingImages = async (text, targetCwd) => {
+    const fromText = await extractImageAttachmentsFromText(text, targetCwd, {
+      allowedDirs: sessionAllowedDirs,
+      maxImages: MAX_IMAGES_PER_TURN
+    });
+    const combined = [];
+    const seen = new Set();
+    for (const item of [...pendingImages, ...fromText]) {
+      if (!item?.path || seen.has(item.path) || combined.length >= MAX_IMAGES_PER_TURN) continue;
+      seen.add(item.path);
+      combined.push(item);
+    }
+    if (pendingImages.length) {
+      pendingImages = [];
+      requestFooterRender();
+    }
+    if (!combined.length) return { text, attachedImages: [] };
+    providerControl?.setPendingImages?.(combined);
+    const note = formatImagePromptNote(combined);
+    return {
+      text: `${text}\n\n${note}`,
+      attachedImages: combined
+    };
+  };
 
   const consumePendingRunContext = text => {
     if (!pendingRunContext) return { text, attachedRun: null };
@@ -242,6 +285,9 @@ export function createWebUI(browser, {
     setEdgeState,
     updateQuotaRecord,
     requestFooterRender,
+    attachImages,
+    getPendingImages: () => [...pendingImages],
+    clearPendingImages: () => { pendingImages = []; requestFooterRender(); },
     toolHistory,
     undoManager,
     extension(pi) {
@@ -264,7 +310,7 @@ export function createWebUI(browser, {
           invalidate() {},
           render: width => [
             theme.fg('accent', 'Copi · Copilot from Chat'),
-            theme.fg('dim', 'Enter send · Esc stop · Ctrl+O details · /model · /think · /run · /allow-dir · /quota · /undo · /resume · /quit')
+            theme.fg('dim', 'Enter send · Ctrl+V/Alt+V paste image · Esc stop · Ctrl+O details · /model · /think · /run · /img · /quota · /undo · /resume · /quit')
           ].map(line => truncateToWidth(line, width))
         }));
         ui.setFooter((tui, theme, data) => {
@@ -284,6 +330,7 @@ export function createWebUI(browser, {
               const parts = [
                 `${ctx.cwd}${branch}`,
                 ...(readonlyState.enabled ? ['[RO]'] : []),
+                ...(pendingImages.length ? [`img: ${pendingImages.length}`] : []),
                 `model: ${modelTag}`,
                 `Edge: ${edgeState}`,
                 ...(quotaText ? [quotaText] : []),
@@ -296,18 +343,20 @@ export function createWebUI(browser, {
         });
       });
 
-      // Expand @path/to/file mentions, plain workspace/allowedDir paths, and any pending /run output locally (0 extra web turns!).
+      // Expand @path/to/file mentions, plain workspace/allowedDir paths, pending /run output, and images locally (0 extra web turns!).
       pi.on('input', async (event, ctx) => {
         if (!event?.text || event.text.trimStart().startsWith('/')) return { action: 'continue' };
         const expanded = await expandFileMentions(event.text, ctx.cwd, { allowedDirs: sessionAllowedDirs });
         const withRun = consumePendingRunContext(expanded.text);
-        if (!expanded.loadedFiles.length && !withRun.attachedRun) return { action: 'continue' };
+        const withImages = await consumePendingImages(withRun.text, ctx.cwd);
+        if (!expanded.loadedFiles.length && !withRun.attachedRun && !withImages.attachedImages.length) return { action: 'continue' };
         if (expanded.loadedEntries?.length) providerControl?.notePreloadedFiles?.(expanded.loadedEntries);
         const notes = [];
         if (expanded.loadedFiles.length) notes.push(`files: ${expanded.loadedFiles.join(', ')}`);
         if (withRun.attachedRun) notes.push(`/run output: ${withRun.attachedRun.command} (exit ${withRun.attachedRun.exitCode})`);
-        ctx.ui?.notify(`Preloaded locally (${notes.join(' · ')})`, 'info');
-        return { action: 'transform', text: withRun.text };
+        if (withImages.attachedImages.length) notes.push(`image(s): ${withImages.attachedImages.map(i => i.name).join(', ')}`);
+        ctx.ui?.notify(`Prepared locally (${notes.join(' · ')})`, 'info');
+        return { action: 'transform', text: withImages.text };
       });
 
       pi.on('session_before_switch', async (event, ctx) => {
@@ -491,7 +540,57 @@ export function createWebUI(browser, {
           const expanded = await expandFileMentions(prompt, ctx.cwd, { allowedDirs: sessionAllowedDirs });
           if (expanded.loadedEntries?.length) providerControl?.notePreloadedFiles?.(expanded.loadedEntries);
           const withRun = consumePendingRunContext(expanded.text);
-          pi.sendUserMessage(withRun.text);
+          const withImages = await consumePendingImages(withRun.text, ctx.cwd);
+          pi.sendUserMessage(withImages.text);
+        }
+      });
+
+      pi.registerCommand('img', {
+        description: 'Attach a clipboard screenshot or local image file to your next message (usage: /img [path|paste|list|clear])',
+        handler: async (args, ctx) => {
+          const raw = (args ?? '').trim();
+          if (raw === 'clear' || raw === '--clear') {
+            pendingImages = [];
+            requestFooterRender();
+            ctx.ui.notify('Cleared queued image attachments.', 'info');
+            return;
+          }
+          if (raw === 'list' || raw === 'ls') {
+            ctx.ui.notify(pendingImages.length
+              ? `Queued image(s) for next message (${pendingImages.length}/${MAX_IMAGES_PER_TURN}):\n${pendingImages.map((img, i) => `  ${i + 1}. ${img.name} (${formatImageSize(img.size)}) — ${img.path.replaceAll('\\', '/')}`).join('\n')}`
+              : 'No images queued. Press Ctrl+V / Alt+V after taking a screenshot, or run /img [path].', 'info');
+            return;
+          }
+          if (!raw || raw === 'paste' || raw === '--paste') {
+            const clip = await readClipboardImageAttachment();
+            if (!clip?.images?.length) {
+              ctx.ui.notify('No image found in clipboard. Take a screenshot (Win+Shift+S) and press Ctrl+V, or run /img <path/to/image.png>.', 'warning');
+              return;
+            }
+            const res = attachImages(clip.images);
+            if (!res.added.length) {
+              ctx.ui.notify(`Image queue is already full (${res.total}/${res.max}). Use /img clear to reset.`, 'warning');
+              return;
+            }
+            const desc = res.added.map(i => `${i.name} (${formatImageSize(i.size)})`).join(', ');
+            ctx.ui.notify(`Attached clipboard image #${res.total}: ${desc} — type your prompt and press Enter (or /img clear).`, 'info');
+            return;
+          }
+          try {
+            const loaded = await loadImageAttachment(raw, ctx.cwd, { allowAnyPath: true });
+            if (!loaded) {
+              ctx.ui.notify(`Could not load image "${raw}". Supported: PNG, JPG, WebP, GIF, BMP.`, 'warning');
+              return;
+            }
+            const res = attachImages([loaded]);
+            if (!res.added.length) {
+              ctx.ui.notify(`Image already queued or queue full (${res.total}/${res.max}).`, 'warning');
+              return;
+            }
+            ctx.ui.notify(`Attached image #${res.total}: ${loaded.name} (${formatImageSize(loaded.size)}) — type your prompt and press Enter (or /img clear).`, 'info');
+          } catch (error) {
+            ctx.ui.notify(error.message, 'error');
+          }
         }
       });
 
@@ -754,6 +853,7 @@ export function createWebUI(browser, {
             `Instructions: ${loadedInstructionFiles.length ? loadedInstructionFiles.join(', ') : '(none)'}`,
             ...(sessionAllowedDirs.length ? [`Allowed dirs: ${sessionAllowedDirs.map(d => d.replaceAll('\\', '/')).join(', ')}`] : []),
             ...(pendingRunContext ? [`Pending /run: "${pendingRunContext.command}" (exit ${pendingRunContext.exitCode}) — attaches to next prompt`] : []),
+            ...(pendingImages.length ? [`Pending images (${pendingImages.length}/${MAX_IMAGES_PER_TURN}): ${pendingImages.map(i => `${i.name} (${formatImageSize(i.size)})`).join(', ')}`] : []),
             `Prompts: ${promptTemplates.length ? promptTemplates.map(p => `/${p.name}`).join(', ') : '(none)'}`,
             `Tools recorded: ${toolHistory.list().length} (Ctrl+O to expand, /inspect to view one)`,
             `Safety guard: ${autoApproveRisky ? 'auto-approved (--yes)' : 'confirm risky commands & outside writes'}`,
@@ -868,7 +968,8 @@ export function createWebUI(browser, {
             const expanded = await expandFileMentions(rendered, ctx.cwd, { allowedDirs: sessionAllowedDirs });
             if (expanded.loadedEntries?.length) providerControl?.notePreloadedFiles?.(expanded.loadedEntries);
             const withRun = consumePendingRunContext(expanded.text);
-            pi.sendUserMessage(withRun.text);
+            const withImages = await consumePendingImages(withRun.text, ctx.cwd);
+            pi.sendUserMessage(withImages.text);
           }
         });
       }

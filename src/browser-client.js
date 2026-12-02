@@ -303,7 +303,7 @@ export class SharedBrowserClient {
     }
   }
 
-  async ask(message, { signal, fresh = false, requireContinuation = false, previousRequestId, modelPreference, turnContext, onSnapshot = () => {}, onStatus = () => {} } = {}) {
+  async ask(message, { signal, fresh = false, requireContinuation = false, previousRequestId, modelPreference, turnContext, images = [], onSnapshot = () => {}, onStatus = () => {} } = {}) {
     if (this.busy) {
       throw Object.assign(new Error('A browser request is already in progress.'), { beforeSend: true });
     }
@@ -350,7 +350,8 @@ export class SharedBrowserClient {
           requireContinuation,
           ...(previousRequestId !== undefined ? { previousRequestId } : {}),
           modelPreference: modelPreference !== undefined ? parseModelPreference(modelPreference) : this.modelPreference,
-          ...(turnContext !== undefined ? { turnContext } : {})
+          ...(turnContext !== undefined ? { turnContext } : {}),
+          ...(Array.isArray(images) && images.length ? { images } : {})
         }),
         signal: controller.signal
       });

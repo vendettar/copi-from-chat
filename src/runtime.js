@@ -10,6 +10,9 @@ import { CopilotBrowser } from './browser.js';
 import { SharedBrowserClient } from './browser-client.js';
 import { copyToClipboard } from './commands.js';
 import { exportSessionToFile } from './export.js';
+import {
+  extractImageAttachmentsFromText, formatImagePromptNote, formatImageSize, readClipboardImageAttachment
+} from './images.js';
 import { loadProjectInstructions } from './instructions.js';
 import {
   DEFAULT_MODEL_PREFERENCE, formatModelPreference, getBuiltinModelPresets,
@@ -34,7 +37,7 @@ const CLI_VERSION = (() => {
 const RESERVED_COMMANDS = new Set([
   'new', 'resume', 'quit', 'exit', 'model', 'think', 'quota', 'undo', 'readonly',
   'doctor', 'export', 'inspect', 'copy', 'copy-code', 'diff', 'status', 'rename', 'reconnect',
-  'cleanup', 'bell', 'web', 'run', 'allow-dir', 'remember', 'logs',
+  'cleanup', 'bell', 'web', 'run', 'img', 'allow-dir', 'remember', 'logs',
   'help', 'settings', 'compact', 'fork', 'tree', 'clone', 'import',
   'thinking', 'scoped-models', 'share', 'bug', 'name', 'session', 'changelog', 'hotkeys',
   'trust', 'login', 'logout', 'reload'
@@ -143,9 +146,39 @@ export function createModelController({ copiPaths, initialPreference = DEFAULT_M
 // while blocking in-place branching/rewind that cannot rewind a live M365 web conversation.
 class CopiInteractiveMode extends InteractiveMode {
   constructor(runtime, options = {}) {
-    const { modelController, ...superOptions } = options;
+    const { modelController, onAttachImages, ...superOptions } = options;
     super(runtime, superOptions);
     this.modelController = modelController;
+    this.onAttachImages = onAttachImages;
+    // Enable BOTH Ctrl+V (works directly in Git Bash / mintty / IDEA) and Alt+V (fallback in Windows Terminal)
+    // for pasting clipboard screenshots without breaking normal text paste.
+    if (typeof this.keybindings?.setUserBindings === 'function') {
+      const current = typeof this.keybindings.getEffectiveConfig === 'function'
+        ? this.keybindings.getEffectiveConfig()
+        : {};
+      this.keybindings.setUserBindings({
+        ...current,
+        'app.clipboard.pasteImage': ['ctrl+v', 'alt+v']
+      });
+    }
+  }
+
+  async handleClipboardPaste() {
+    if (this.onAttachImages) {
+      const clip = await readClipboardImageAttachment().catch(() => null);
+      if (clip?.images?.length) {
+        const res = this.onAttachImages(clip.images);
+        if (res?.added?.length) {
+          const desc = res.added.map(i => `${i.name} (${formatImageSize(i.size)})`).join(', ');
+          this.showStatus(`Attached clipboard image #${res.total}: ${desc} — type your prompt & press Enter (or /img clear)`);
+        } else {
+          this.showWarning(`Image queue is full (${res?.total ?? 0}/${res?.max ?? 4}). Use /img clear to reset.`);
+        }
+        this.ui.requestRender();
+        return;
+      }
+    }
+    return super.handleClipboardPaste();
   }
 
   async _applyModelChoice(input) {
@@ -552,6 +585,7 @@ export async function createRuntime({
     return {
       ...created,
       providerControl,
+      webUI,
       services, diagnostics: services.diagnostics
     };
   } catch (error) {
@@ -597,6 +631,7 @@ export async function runAgent({
   let runtime;
   let mode;
   let activeProviderControl = null;
+  let activeWebUI = null;
   const interrupt = () => { process.exitCode = 130; void runtime?.session.abort(); };
 
   try {
@@ -616,6 +651,7 @@ export async function runAgent({
         sharedBrowserOptions
       });
       activeProviderControl = created.providerControl;
+      activeWebUI = created.webUI;
       return created;
     };
     runtime = await createAgentSessionRuntime(factory, {
@@ -626,13 +662,23 @@ export async function runAgent({
     });
 
     if (interactive) {
-      const expanded = prompt ? await expandFileMentions(prompt, runtime.cwd, { allowedDirs }) : null;
-      if (expanded?.loadedEntries?.length) {
-        activeProviderControl?.notePreloadedFiles?.(expanded.loadedEntries);
+      let initialText = prompt;
+      if (initialText) {
+        const expanded = await expandFileMentions(initialText, runtime.cwd, { allowedDirs });
+        if (expanded?.loadedEntries?.length) {
+          activeProviderControl?.notePreloadedFiles?.(expanded.loadedEntries);
+        }
+        initialText = expanded.text;
+        const initialImgs = await extractImageAttachmentsFromText(initialText, runtime.cwd, { allowedDirs });
+        if (initialImgs.length) {
+          activeProviderControl?.setPendingImages?.(initialImgs);
+          initialText = `${initialText}\n\n${formatImagePromptNote(initialImgs)}`;
+        }
       }
       mode = new CopiInteractiveMode(runtime, {
-        initialMessage: expanded?.text,
-        modelController
+        initialMessage: initialText,
+        modelController,
+        onAttachImages: imgs => activeWebUI?.attachImages?.(imgs)
       });
       await mode.run();
     } else {
@@ -651,7 +697,13 @@ export async function runAgent({
       if (expanded.loadedEntries?.length) {
         activeProviderControl?.notePreloadedFiles?.(expanded.loadedEntries);
       }
-      await session.prompt(expanded.text);
+      let finalPrompt = expanded.text;
+      const imgs = await extractImageAttachmentsFromText(finalPrompt, runtime.cwd, { allowedDirs });
+      if (imgs.length) {
+        activeProviderControl?.setPendingImages?.(imgs);
+        finalPrompt = `${finalPrompt}\n\n${formatImagePromptNote(imgs)}`;
+      }
+      await session.prompt(finalPrompt);
       const last = session.state.messages.findLast(message => message.role === 'assistant');
       if (process.exitCode !== 130 && (!last || last.stopReason !== 'stop')) {
         throw new Error(last?.errorMessage ?? 'The task did not complete.');

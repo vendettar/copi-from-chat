@@ -133,12 +133,19 @@ function formatShortTime(timestamp) {
   return `${hh}:${mm}`;
 }
 
-const DISPLAY_PRELOAD_BLOCK = /\n\n\[Preloaded @?file context — [^\]]+\]\n([\s\S]*?)(?=\n\n\[Local \/run output — |$)/;
-const DISPLAY_LOCAL_RUN_BLOCK = /\n\n\[Local \/run output — [^\]]+\]\n([\s\S]*)$/;
+const DISPLAY_PRELOAD_BLOCK = /\n\n\[Preloaded @?file context — [^\]]+\]\n([\s\S]*?)(?=\n\n\[Local \/run output — |\n\n\[Attached image\(s\) uploaded to this web chat: |$)/;
+const DISPLAY_LOCAL_RUN_BLOCK = /\n\n\[Local \/run output — [^\]]+\]\n([\s\S]*?)(?=\n\n\[Attached image\(s\) uploaded to this web chat: |$)/;
+const DISPLAY_IMAGE_BLOCK = /\n\n\[Attached image\(s\) uploaded to this web chat: ([^\]]+?)(?: — [^\]]+)?\]$/;
 const DISPLAY_DIFF_BLOCK = /\n\nGit diff:\n```diff\n([\s\S]*?)\n```$/;
 
 function collapsePreloadForDisplay(markdown) {
   let out = markdown;
+  let imageBadge = '';
+  const imgMatch = DISPLAY_IMAGE_BLOCK.exec(out);
+  if (imgMatch) {
+    imageBadge = `\n\n> Attached image(s): ${imgMatch[1].trim()}`;
+    out = out.slice(0, imgMatch.index);
+  }
   let runBadge = '';
   const localRun = DISPLAY_LOCAL_RUN_BLOCK.exec(out);
   if (localRun) {
@@ -160,7 +167,7 @@ function collapsePreloadForDisplay(markdown) {
     const lineCount = diff[1].split(/\r?\n/).length;
     out = `${out.slice(0, diff.index)}\n\n> Attached local git diff (${lineCount} lines)`;
   }
-  return `${out}${runBadge}`;
+  return `${out}${runBadge}${imageBadge}`;
 }
 
 export function createRoleMarkdownTransformer({ getModelTag = () => 'think' } = {}) {

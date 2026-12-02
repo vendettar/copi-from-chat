@@ -12,7 +12,12 @@ import {
 } from '../src/pi-provider.js';
 import { createRuntime } from '../src/runtime.js';
 import { exportSessionToFile } from '../src/export.js';
+import {
+  detectImageMimeFromBytes, extractImageAttachmentsFromText, formatImagePromptNote,
+  loadImageAttachment, readClipboardImageAttachment
+} from '../src/images.js';
 import { ensureCopiDirs, getCopiPaths } from '../src/paths.js';
+import { createRoleMarkdownTransformer } from '../src/tool-ui.js';
 import { buildEditFailureHint, runPostEditSyntaxCheck } from '../src/post-edit-check.js';
 import { collectWorkspaceSnapshot, expandFileMentions } from '../src/precontext.js';
 import { loadPromptTemplates, renderPromptTemplate } from '../src/prompts.js';
@@ -922,4 +927,73 @@ test('fetchLatestRelease falls back to curl API and non-API redirect URL when No
   });
   assert.equal(viaRedirect.version, '0.2.5');
   assert.equal(viaRedirect.downloadUrl, 'https://github.com/vendettar/copi-from-chat/releases/download/v0.2.5/copi-from-chat-0.2.5.tgz');
+});
+
+test('image attachments detect PNG/JPEG paths, read clipboard PNGs, collapse badges, and pass images out-of-band without base64 bloat', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'copi-img-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'shots'));
+  // Minimal valid 1x1 PNG bytes.
+  const pngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex'
+  );
+  const imgFile = join(root, 'shots', 'err.png');
+  await writeFile(imgFile, pngBytes);
+
+  assert.equal(detectImageMimeFromBytes(pngBytes), 'image/png');
+  const loaded = await loadImageAttachment('shots/err.png', root);
+  assert.equal(loaded.mimeType, 'image/png');
+  assert.equal(loaded.name, 'err.png');
+
+  const extracted = await extractImageAttachmentsFromText('请帮我看看 shots/err.png 里的报错（不要看 https://example.com/a.png）', root);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0].path, imgFile);
+
+  // Clipboard reader saves native PNG bytes into temp file cleanly.
+  const clip = await readClipboardImageAttachment({
+    platform: 'darwin',
+    readNativeImage: async () => pngBytes
+  });
+  assert.equal(clip.images.length, 1);
+  assert.equal(clip.images[0].mimeType, 'image/png');
+  t.after(() => rm(clip.images[0].path, { force: true }).catch(() => {}));
+
+  // Role markdown transformer collapses the image prompt note into a clean 1-line badge.
+  const note = formatImagePromptNote(extracted);
+  const md = createRoleMarkdownTransformer()(`看图排查\n\n${note}`, { messageType: 'user' });
+  assert.match(md, /> Attached image\(s\): err\.png/);
+
+  // Provider delivers queued images out-of-band via browser.ask({ images }) ONLY on the user turn,
+  // never dumping base64 into TASK_CONTEXT_JSON and never re-uploading on toolResult follow-ups!
+  const seen = [];
+  const control = {};
+  const bashTool = { name: 'bash', description: 'Run', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } };
+  let turn = 0;
+  const provider = createCopilotProvider({
+    async ask(prompt, opts) {
+      turn++;
+      seen.push({ prompt, images: opts.images ?? [] });
+      const req = JSON.parse(prompt.split('\nTASK_CONTEXT_JSON:\n')[1]);
+      if (turn === 1) return mkReply(req, { type: 'tool_calls', calls: [{ name: 'bash', arguments: { command: 'echo ok' } }] });
+      return mkReply(req, { type: 'final', lines: ['Image inspected!'] });
+    }
+  }, { control });
+
+  control.setPendingImages(extracted);
+  const run = async msgs => {
+    const s = provider.streamSimple(provider.getModels()[0], normalizeContext({ systemPrompt: 'Work.', messages: msgs, tools: [bashTool] }), { sessionId: 'img-s' });
+    for await (const _ of s) {}
+    return s.result();
+  };
+
+  const a1 = await run([user(`Inspect\n\n${note}`)]);
+  assert.equal(seen[0].images.length, 1);
+  assert.equal(seen[0].images[0].name, 'err.png');
+  assert.ok(!seen[0].prompt.includes(pngBytes.toString('base64')), 'Must never inline base64 image data into TASK_CONTEXT_JSON');
+
+  const tr = { role: 'toolResult', toolCallId: a1.content[0].id, toolName: 'bash', isError: false, content: [{ type: 'text', text: 'ok' }], timestamp: 2 };
+  const a2 = await run([user(`Inspect\n\n${note}`), a1, tr]);
+  assert.equal(a2.stopReason, 'stop');
+  assert.equal(seen[1].images.length, 0, 'Must NOT re-upload images on toolResult continuation turns');
 });

@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { getCopiPaths } from './paths.js';
 import {
   DEFAULT_MODEL_PREFERENCE, modelPreferenceKey, parseModelPreference,
@@ -161,6 +161,149 @@ function readComposerState(elements) {
     return text;
   };
   return { count: 1, text: el.matches('input, textarea') ? el.value : read(el), contentEditable: el.isContentEditable };
+}
+
+const INPUT_CSS = '#m365-chat-editor-target-element, [contenteditable="true"][data-lexical-editor="true"], [contenteditable="true"][role="textbox"][aria-label="Message Copilot" i]';
+const RESPONSES_CSS = '[data-testid="markdown-reply"], [data-message-author-role="assistant"], [data-author="assistant"]';
+
+async function countComposerAttachments(page) {
+  return page.evaluate(({ inputSelector, responsesSelector }) => {
+    const visible = el => el && el.getClientRects && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const composer = [...document.querySelectorAll(inputSelector)].find(visible) ?? null;
+    const seen = new Set();
+
+    // Count global composer attachment thumbnails/chips (excluding assistant reply messages).
+    const isInsideReply = el => Boolean(el.closest && el.closest(responsesSelector));
+    const selectors = [
+      'img[src^="blob:"]',
+      'img[src^="data:image/"]',
+      '[data-testid*="attachment" i]',
+      '[data-testid*="image-preview" i]',
+      '[data-testid*="thumbnail" i]',
+      'button[aria-label*="Remove" i]',
+      'button[aria-label*="Delete" i]',
+      'button[aria-label*="移除" i]',
+      'button[aria-label*="删除" i]'
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (!visible(el) || isInsideReply(el)) continue;
+        seen.add(el);
+      }
+    }
+
+    // Also inspect the composer's local container (up to 4 ancestors not enclosing replies) for any uploaded <img>.
+    let container = composer?.parentElement ?? null;
+    for (let depth = 0; depth < 4 && container; depth++) {
+      if (container.querySelector(responsesSelector)) break;
+      for (const img of container.querySelectorAll('img')) {
+        if (!visible(img)) continue;
+        const rect = img.getBoundingClientRect();
+        if (rect.width >= 20 && rect.height >= 20) seen.add(img);
+      }
+      container = container.parentElement;
+    }
+
+    const uploading = [...document.querySelectorAll('[role="progressbar"], [aria-label*="uploading" i], [aria-label*="正在上传" i]')]
+      .some(el => visible(el) && !isInsideReply(el));
+
+    return { count: seen.size, uploading };
+  }, { inputSelector: INPUT_CSS, responsesSelector: RESPONSES_CSS }).catch(() => ({ count: 0, uploading: false }));
+}
+
+async function attachImagesToComposer(page, composer, images, { signal, onStatus = () => {} } = {}) {
+  if (!Array.isArray(images) || !images.length) return;
+  signal?.throwIfAborted();
+  onStatus(`Attaching ${images.length} image(s) to Copilot...`);
+
+  const prepared = [];
+  for (const item of images) {
+    signal?.throwIfAborted();
+    const bytes = typeof item.base64 === 'string'
+      ? Buffer.from(item.base64, 'base64')
+      : await readFile(item.path);
+    prepared.push({
+      path: item.path ?? null,
+      name: item.name || (item.path ? basename(item.path) : 'screenshot.png'),
+      mimeType: item.mimeType || 'image/png',
+      base64: bytes.toString('base64')
+    });
+  }
+
+  const waitForIncrease = async (beforeCount, timeoutMs = 4500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      const state = await countComposerAttachments(page);
+      if (state.count > beforeCount && !state.uploading) {
+        return true;
+      }
+      await delay(150, undefined, { signal });
+    }
+    const finalState = await countComposerAttachments(page);
+    return finalState.count > beforeCount;
+  };
+
+  // Strategy 1 (Primary): Dispatch a real ClipboardEvent('paste') with DataTransfer + File(s)
+  // directly onto the focused M365 composer — identical to manually pressing Ctrl+V in Edge.
+  const beforePaste = (await countComposerAttachments(page)).count;
+  await composer.first().click({ timeout: 5000 }).catch(() => {});
+  const pasted = await composer.first().evaluate((el, files) => {
+    try {
+      el.focus?.();
+      const dt = new DataTransfer();
+      for (const f of files) {
+        const binary = atob(f.base64);
+        const arr = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+        dt.items.add(new File([arr], f.name, { type: f.mimeType }));
+      }
+      const ev = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      el.dispatchEvent(ev);
+      return true;
+    } catch {
+      return false;
+    }
+  }, prepared.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))).catch(() => false);
+
+  if (pasted && await waitForIncrease(beforePaste, 4500)) {
+    // Wait briefly for M365 to finish binding uploaded image preview metadata to the draft.
+    await delay(350, undefined, { signal });
+    return;
+  }
+
+  // Strategy 2 (Fallback): Locate an <input type="file"> (clicking "+" / Upload button if needed) and setInputFiles.
+  const filePaths = prepared.map(p => p.path).filter(Boolean);
+  if (filePaths.length === prepared.length) {
+    const beforeUpload = (await countComposerAttachments(page)).count;
+    let fileInput = page.locator('input[type="file"]').first();
+    if (!(await fileInput.count())) {
+      const addBtn = page.getByRole('button', {
+        name: /^(?:add|upload|attach|insert|添加|上传|附件|图片|\+)(?:.*)?$/i
+      }).filter({ visible: true }).first();
+      if (await addBtn.count()) {
+        await addBtn.click({ timeout: 3000 }).catch(() => {});
+        await delay(250, undefined, { signal });
+      }
+      fileInput = page.locator('input[type="file"]').first();
+    }
+    if (await fileInput.count()) {
+      await fileInput.setInputFiles(filePaths);
+      if (await waitForIncrease(beforeUpload, 6000)) {
+        await delay(350, undefined, { signal });
+        return;
+      }
+    }
+  }
+
+  throw tagError(
+    new Error('Could not attach image(s) to the Microsoft 365 Copilot input box (neither paste nor file upload showed a preview). Nothing was sent.'),
+    { beforeSend: true, code: 'COPILOT_IMAGE_ATTACH_FAILED' }
+  );
 }
 
 async function readComposer(composer, step) {
@@ -706,7 +849,7 @@ export class CopilotTab {
     }
   }
 
-  async ask(message, { signal, fresh = false, requireContinuation = false, previousRequestId, modelPreference, turnContext = {}, onSnapshot = () => {}, onStatus = () => {}, onEvent = () => {} } = {}) {
+  async ask(message, { signal, fresh = false, requireContinuation = false, previousRequestId, modelPreference, turnContext = {}, images = [], onSnapshot = () => {}, onStatus = () => {}, onEvent = () => {} } = {}) {
     if (this.busy) throw tagError(new Error('A browser request is already in progress.'), { beforeSend: true });
     if (this.uncertain && !fresh) {
       throw new Error('The previous exchange is uncertain. Start a new web conversation before sending another request.');
@@ -791,6 +934,10 @@ export class CopilotTab {
         }
         if (normalize(input.text)) {
           throw tagError(new Error('The webpage contains an unsent draft. Resolve it in the browser before trying again.'), { beforeSend: true });
+        }
+
+        if (Array.isArray(images) && images.length > 0) {
+          await attachImagesToComposer(page, composer, images, { signal, onStatus });
         }
 
         const initialReply = await replies.evaluateAll(readReply, null);

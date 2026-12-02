@@ -424,6 +424,7 @@ export async function startBrowserHost({
             ...(body.previousRequestId !== undefined ? { previousRequestId: body.previousRequestId } : {}),
             ...(body.modelPreference !== undefined ? { modelPreference: body.modelPreference } : {}),
             ...(body.turnContext !== undefined ? { turnContext: body.turnContext } : {}),
+            ...(Array.isArray(body.images) && body.images.length ? { images: body.images } : {}),
             onStatus: message => writeEvent({ type: 'status', message }),
             onSnapshot: snapshot => writeEvent({ type: 'snapshot', snapshot }),
             onEvent: detail => {

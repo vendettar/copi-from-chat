@@ -669,6 +669,7 @@ export function createCopilotProvider(browser, {
   let busy = false, needsNewChat = false, webTurnsInTab = 0, webCharsInTab = 0;
   const tabReadCache = new Map();
   let pendingPreloads = [];
+  let pendingTurnImages = [];
   const nextRequestId = () => `r${++requestSeq}-${randomBytes(2).toString('hex')}`;
 
   if (control && typeof control === 'object') {
@@ -680,6 +681,12 @@ export function createCopilotProvider(browser, {
       webCharsInTab = 0;
       tabReadCache.clear();
       pendingPreloads = [];
+      pendingTurnImages = [];
+    };
+    control.setPendingImages = items => {
+      pendingTurnImages = Array.isArray(items)
+        ? items.filter(item => item && (typeof item.path === 'string' || typeof item.base64 === 'string'))
+        : [];
     };
     control.notePreloadedFiles = entries => {
       if (!Array.isArray(entries)) return;
@@ -806,8 +813,9 @@ export function createCopilotProvider(browser, {
 
         const quotaState = await getQuotaState().catch(() => ({ thinkLimited: false }));
         let thinkLimited = Boolean(quotaState?.thinkLimited);
+        const turnImages = !isToolResultTurn && pendingTurnImages.length ? pendingTurnImages.splice(0) : [];
 
-        const ask = async (payload, fresh, { overridePreference, toolResultTurn = isToolResultTurn } = {}) => {
+        const ask = async (payload, fresh, { overridePreference, toolResultTurn = isToolResultTurn, images = [] } = {}) => {
           if (fresh) {
             lastReplySignature = null;
             tabReadCache.clear();
@@ -832,7 +840,9 @@ export function createCopilotProvider(browser, {
             ? `#${effectivePref.index}`
             : (effectivePref?.name ?? 'auto');
 
-          onStatus(`Sending to Copilot (${tierLabel})...`);
+          onStatus(images.length
+            ? `Attaching ${images.length} image(s) & sending to Copilot (${tierLabel})...`
+            : `Sending to Copilot (${tierLabel})...`);
           let lastReportedBucket = -1;
           let lastReportedPhase = '';
           try {
@@ -843,6 +853,7 @@ export function createCopilotProvider(browser, {
               previousRequestId: !fresh ? (payload.previousRequestId ?? payload.replacesRequestId ?? lastTurn?.requestId) : undefined,
               modelPreference: effectivePref,
               turnContext,
+              ...(images.length ? { images } : {}),
               onStatus,
               onSnapshot: async snapshot => {
                 const liveText = snapshot?.text ?? '';
@@ -884,7 +895,7 @@ export function createCopilotProvider(browser, {
           let current = payload;
           let response;
           try {
-            response = await ask(current, fresh);
+            response = await ask(current, fresh, { images: turnImages });
           } catch (error) {
             // If M365 showed a page-level limit banner preventing Send (beforeSend), handle auto-downgrade cleanly.
             if (error?.limitNotice?.limited && !options.signal?.aborted) {
@@ -896,7 +907,7 @@ export function createCopilotProvider(browser, {
               await onActivity('recovery_retry', { sessionId, reason: error.code ?? error.message });
               onStatus('Web conversation lost before Send; restoring local context in a fresh chat...');
               current = await buildBootstrapPayload(nextRequestId(), { resumed: true });
-              response = await ask(current, true);
+              response = await ask(current, true, { images: turnImages });
             } else {
               throw error;
             }
@@ -912,12 +923,12 @@ export function createCopilotProvider(browser, {
               await onActivity('quota_downgrade', { sessionId, from: 'think', to: 'quick', excerpt: limitNotice.excerpt });
               onStatus('Think deeper reached daily limit; switching to quick and continuing in a fresh chat...');
               current = await buildBootstrapPayload(nextRequestId(), { resumed: rawMessages.length > 1 });
-              response = await ask(current, true, { overridePreference: { kind: 'preset', name: 'quick' }, toolResultTurn: true });
+              response = await ask(current, true, { overridePreference: { kind: 'preset', name: 'quick' }, toolResultTurn: true, images: turnImages });
             } else if (limitNotice.kind === 'conversation_limit') {
               await onActivity('conversation_limit_rotate', { sessionId, excerpt: limitNotice.excerpt });
               onStatus('Web conversation hit M365 turn limit; restoring local context in a fresh chat...');
               current = await buildBootstrapPayload(nextRequestId(), { resumed: rawMessages.length > 1 });
-              response = await ask(current, true);
+              response = await ask(current, true, { images: turnImages });
             } else if (limitNotice.kind === 'daily_limit') {
               throw new Error(`Microsoft 365 Copilot reported a daily usage limit (${limitNotice.excerpt}). Try /model quick or /model auto.`);
             }
